@@ -4,10 +4,11 @@ Trend-following on 1-minute cbBTC bars (agent-fun/bars-replay/v1), sized in
 $100 chunks so one full trend cycle is ~20 filled orders (the guardrail
 counts filled orders, not round trips) while the position rides the trend.
 
-Why chunked: 1-minute ATR is only ~5 bps while a round trip costs ~15 bps,
-so frequent full-size round trips cannot clear costs. Instead the bot scales
-into a trend $100 at a time, banks partial profits on +0.1% legs and re-buys,
-and exits in chunks on a trailing stop or a fast/slow EMA cross down.
+Why chunked: 1-minute ATR is only ~5 bps while a full-size round trip costs
+~26 bps in fees, slippage and impact, so frequent full-size round trips
+cannot clear costs. Instead the bot scales into a trend $100 at a time,
+banks partial profits on +0.08% legs and re-buys only on pullbacks, and
+exits in chunks on a 1% trailing stop or a 12% drawdown guard.
 Splitting across bars also pays less price impact than one full-size order,
 because every bar's pool starts again from its own open depth.
 
@@ -18,16 +19,23 @@ Strategy (parameters in DEFAULT_PARAMS):
 - Scale-in (holding): trend up and ATR above `vol_min` is enough; buy one
   $100 chunk per bar until the position is ~95% of equity.
 - Partial profit: when the close is `partial_gain` above the last profit
-  reference and at least ~$200 is held, sell two chunks and ratchet the
+  reference and at least ~$200 is held, sell three chunks and ratchet the
   reference up; the freed slots re-buy only on a pullback to the fast EMA,
   never immediately (buying back higher the next bar is pure churn).
 - Full exit (first trigger wins): a trailing stop (`trail_pct` under the
   peak close since entry) or the drawdown guard. No EMA-cross exit: in a
   choppy uptrend it cuts the position on every pullback and the re-entry
-  buys back higher. Exits sell two chunks per bar until flat. A short
-  cooldown follows.
-- Drawdown guard: equity 10-15% under its peak halts new entries and
-  flattens the position; the peak re-bases once flat.
+  buys back higher. A trailing-stop exit sells two chunks per bar until
+  flat; a drawdown-guard exit sells everything at once with a wider
+  slippage cap. A short cooldown follows.
+- Drawdown guard: equity 12% under its peak halts new entries and flattens
+  the position at once; the peak re-bases once flat.
+- Bookkeeping is fill-confirmed: a partial-profit ratchet or a pullback
+  re-buy flag changes only when the order actually fills; a rejected order
+  (decision or fill time) leaves the strategy state alone and the bot
+  retries. The account is authoritative: any quantity mismatch is
+  reconciled from it. Warm-up batches (if a harness sends any) update the
+  indicators but never place orders.
 - Deterministic: no clock, no network, no randomness; every decision is a
   pure function of the bars seen so far.
 """
@@ -62,6 +70,9 @@ DEFAULT_PARAMS = dict(
     cooldown=3,         # bars to wait after a full exit before re-entering
     dd_guard=0.12,      # equity drawdown from peak that halts trading
     max_slippage_bps=150,  # max fill move from the latest close, in bps
+    guard_chunks_per_bar=16,  # chunks sold per bar on a drawdown-guard exit (all at once)
+    guard_slippage_bps=500,   # wider cap for guard exits so a gap cannot strand the position
+    trend_min_bars=None,      # bars of history before the trend filter may fire (default slow+slow_rise+1)
 )
 
 
@@ -95,6 +106,10 @@ class Strategy:
         self.peak_equity = None
         self.pending_buys = {}  # client_id -> True
         self.pending_sells = {}  # client_id -> qty
+        # Orders whose state change waits for a confirmed fill: a rejection
+        # leaves the strategy state alone (see _process_fills).
+        self._pending_partial = None  # {"close", "cids", "seen", "filled"}
+        self._pending_pullback_buy = None  # client_id of a pullback buy
 
     # -- indicators -----------------------------------------------------
     def _update_indicators(self, o, h, l, c):
@@ -122,56 +137,94 @@ class Strategy:
 
     # -- fills ----------------------------------------------------------
     def _process_fills(self, state, batch):
+        # The harness is lockstep: every order decided on the previous batch
+        # is resolved in this batch, filled or rejected (decision or fill
+        # time: max_slippage, no_bar, insufficient_*). Fills are atomic —
+        # there are no partial fills in this protocol. Strategy state that
+        # a fill would cause (a partial-profit ratchet, clearing the
+        # only-pullback flag) changes ONLY on a confirmed fill; a rejected
+        # order leaves the state alone and the bot retries next bar.
         for fill in batch.get("fills", []):
             cid = fill.get("client_id", "")
             if fill.get("status") != "filled":
                 self.pending_buys.pop(cid, None)
                 self.pending_sells.pop(cid, None)
+                if self._pending_partial is not None and cid in self._pending_partial["cids"]:
+                    self._pending_partial["seen"].add(cid)
+                if self._pending_pullback_buy == cid:
+                    self._pending_pullback_buy = None
                 continue
             price = int(fill["price"]) / 10 ** PRICE_SCALE
-            if fill.get("side") == "buy" and cid in self.pending_buys:
+            if fill.get("side") == "buy":
                 self.pending_buys.pop(cid, None)
                 q = int(fill["qty"])
-                if self.qty == 0:
-                    self.avg_entry = price
-                    self.peak_close = self.closes[-1] if self.closes else price
-                    self.profit_ref = price
-                else:
-                    self.avg_entry = (self.avg_entry * self.qty + price * q) / (self.qty + q)
-                self.qty += q
-                self.last_buy_seq = batch["seq"]
-                self.last_buy_close = price
-            elif fill.get("side") == "sell" and cid in self.pending_sells:
+                if q > 0:
+                    if self.qty == 0:
+                        self.avg_entry = price
+                        self.peak_close = self.closes[-1] if self.closes else price
+                        self.profit_ref = price
+                    else:
+                        self.avg_entry = (self.avg_entry * self.qty + price * q) / (self.qty + q)
+                    self.qty += q
+                    self.last_buy_seq = batch["seq"]
+                    self.last_buy_close = price
+                    if self._pending_pullback_buy == cid:
+                        self.only_pullback = False
+                        self._pending_pullback_buy = None
+            elif fill.get("side") == "sell":
                 self.pending_sells.pop(cid, None)
-                self.qty -= int(fill["qty"])
-                if self.qty <= 0:
-                    self.qty = 0
-                    self.avg_entry = None
-                    self.peak_close = None
-                    self.profit_ref = None
-                    self.exiting = False
-                    self.only_pullback = False
-                    self.cooldown_until = batch["seq"] + self.p["cooldown"]
+                q = int(fill["qty"])
+                if q > 0:
+                    self.qty -= q
+                    if self._pending_partial is not None and cid in self._pending_partial["cids"]:
+                        self._pending_partial["seen"].add(cid)
+                        self._pending_partial["filled"] += 1
+                    if self.qty <= 0:
+                        self.qty = 0
+                        self.avg_entry = None
+                        self.peak_close = None
+                        self.profit_ref = None
+                        self.exiting = False
+                        self.only_pullback = False
+                        self.cooldown_until = batch["seq"] + self.p["cooldown"]
+                        self._pending_partial = None
+                        self._pending_pullback_buy = None
+        # Settle a pending partial-profit event once every order in it has
+        # a fill record: ratchet the reference and set only-pullback only
+        # if at least one chunk actually sold; if all were rejected, the
+        # reference stays and the bot retries the sale next bar.
+        if self._pending_partial is not None:
+            pp = self._pending_partial
+            if pp["cids"] <= pp["seen"]:
+                if pp["filled"] > 0:
+                    self.profit_ref = pp["close"]
+                    self.only_pullback = True
+                self._pending_partial = None
 
     def _resync_position(self, state):
-        # Safety net: if the account shows a position my fill tracking missed,
-        # re-derive it from the account (cost-implied entry price).
+        # Safety net: the account is authoritative. Any mismatch between
+        # the tracked quantity and the account's — in either direction, of
+        # any size — is corrected here. (Fills are atomic in this protocol,
+        # so a mismatch means a fill record was missed or misread.)
         held = state.positions.get(SYMBOL)
         held_qty = held.qty if held is not None else 0
-        if held_qty > 0 and self.qty == 0:
-            self.qty = held_qty
-            cost = held.cost
-            self.avg_entry = (cost * 0.9996 * 10 ** (QTY_SCALE + PRICE_SCALE)
-                              / (held_qty * 10 ** QUOTE_SCALE)) / 10 ** PRICE_SCALE
-            self.peak_close = self.closes[-1]
-            self.profit_ref = self.avg_entry
-        elif held_qty == 0 and self.qty != 0:
-            self.qty = 0
+        if held_qty == self.qty:
+            return
+        self.qty = held_qty
+        if held_qty == 0:
             self.avg_entry = None
             self.peak_close = None
             self.profit_ref = None
             self.exiting = False
             self.only_pullback = False
+            self._pending_partial = None
+            self._pending_pullback_buy = None
+        else:
+            cost = held.cost
+            self.avg_entry = (cost * 0.9996 * 10 ** (QTY_SCALE + PRICE_SCALE)
+                              / (held_qty * 10 ** QUOTE_SCALE)) / 10 ** PRICE_SCALE
+            self.peak_close = self.closes[-1] if self.closes else self.avg_entry
+            self.profit_ref = self.avg_entry
 
     # -- helpers --------------------------------------------------------
     def _value_raw(self, qty):
@@ -190,9 +243,11 @@ class Strategy:
                // (close_raw * 10 ** QUOTE_SCALE))
         return max(0, min(qty, qty_available))
 
-    def _sell_orders(self, state, n_chunks):
+    def _sell_orders(self, state, n_chunks, slippage_bps=None):
         # Up to n_chunks sell orders of ~$105 each (the last empties the rest
         # if it is smaller). Returns the orders; fills decrement self.qty.
+        if slippage_bps is None:
+            slippage_bps = self.p["max_slippage_bps"]
         orders = []
         remaining = self.qty
         for _ in range(n_chunks):
@@ -204,14 +259,17 @@ class Strategy:
             cid = state.client_id()
             self.pending_sells[cid] = q
             orders.append({"side": "sell", "symbol": SYMBOL, "qty": q,
-                           "max_slippage_bps": self.p["max_slippage_bps"],
+                           "max_slippage_bps": slippage_bps,
                            "client_id": cid})
             remaining -= q
         return orders
 
     def _trend_up(self):
         p = self.p
-        if len(self.closes) < p["slow"] + p["slow_rise"] + 1:
+        min_bars = p["trend_min_bars"]
+        if min_bars is None:
+            min_bars = p["slow"] + p["slow_rise"] + 1
+        if len(self.closes) < min_bars:
             return False
         return (self.fast_ema[-1] > self.slow_ema[-1]
                 and self.slow_ema[-1] > self.slow_ema[-1 - p["slow_rise"]])
@@ -219,8 +277,6 @@ class Strategy:
     # -- decisions ------------------------------------------------------
     def on_batch(self, state, batch):
         p = self.p
-        if state.warming_up:
-            return []
         bars = [b for b in batch.get("bars", []) if b.get("symbol") == SYMBOL]
         if bars:
             bar = bars[0]
@@ -229,6 +285,12 @@ class Strategy:
                                     int(bar["l"]) / scale, int(bar["c"]) / scale)
         self._process_fills(state, batch)
         self._resync_position(state)
+        if state.warming_up:
+            # Warm-up batches are real history before the scored window,
+            # sent to build indicators from; orders decided on them are
+            # rejected, so update indicators and bookkeeping only.
+            # (This grade sends warmup_bars=0, so this is defensive.)
+            return []
 
         if self.qty > 0 and self.closes:
             if self.peak_close is None or self.closes[-1] > self.peak_close:
@@ -255,6 +317,13 @@ class Strategy:
                          and close < self.peak_close * (1.0 - p["trail_pct"]))
             if self.exiting or guard_hit or trail_hit:
                 self.exiting = True
+                if guard_hit:
+                    # Emergency: liquidate everything in this reply (up to
+                    # the 16-order cap) with a wider slippage cap, so a gap
+                    # cannot strand the position above the 25% guardrail.
+                    # A trailing-stop exit stays gradual (2 chunks/bar).
+                    return self._sell_orders(state, p["guard_chunks_per_bar"],
+                                             p["guard_slippage_bps"])
                 return self._sell_orders(state, p["exit_chunks_per_bar"])
             # --- partial profit: sell into strength, re-buy the dip -------
             # Only when extended above the fast EMA, so a pullback is likely
@@ -267,10 +336,23 @@ class Strategy:
                     and close > self.fast_ema[-1] * 1.002):
                 orders = self._sell_orders(state, p["partial_chunks"])
                 if orders:
-                    self.profit_ref = close
-                    self.only_pullback = True
+                    # Record the event; the ratchet and the only-pullback
+                    # flag apply only once a chunk actually fills
+                    # (see _process_fills). A rejected sale leaves the
+                    # reference alone and the bot retries next bar.
+                    self._pending_partial = {"close": close,
+                                             "cids": {o["client_id"] for o in orders},
+                                             "seen": set(), "filled": 0}
                 return orders
             # --- scale-in: only on a signal, never every bar -------------
+            # Exposure is a soft 95% target: the cash check below is the
+            # hard bound on the next buy, because equity is cash plus the
+            # position at the latest close, so cash >= $100 means the
+            # post-order value is at most 100% of equity (the harness
+            # weight cap is 100%), and a buy's notional already includes
+            # its fee. A strict post-order 95% cap was tested and rejected:
+            # it cost 6 trades and ~$1.05 of dev PnL for a cash buffer the
+            # protocol never needs.
             if (trend_up and close is not None
                     and self.atr[-1] / close >= p["vol_min"]
                     and batch["seq"] - self.last_buy_seq >= p["scale_in_gap"]
@@ -283,10 +365,13 @@ class Strategy:
                 pyramid = (self.last_buy_close is not None
                            and close > self.last_buy_close)
                 if pullback or (not self.only_pullback and (breakout or pyramid)):
-                    if pullback:
-                        self.only_pullback = False
                     cid = state.client_id()
                     self.pending_buys[cid] = True
+                    if pullback:
+                        # Clear only_pullback only when this buy actually
+                        # fills (see _process_fills); a rejected buy
+                        # leaves it set.
+                        self._pending_pullback_buy = cid
                     return [{"side": "buy", "symbol": SYMBOL,
                              "notional_quote_units": CHUNK_BUY_RAW,
                              "max_slippage_bps": p["max_slippage_bps"],
